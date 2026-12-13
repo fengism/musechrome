@@ -1,0 +1,150 @@
+name: Build Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/build-windows.yml
+      - requirements-build.txt
+      - musechrome/**
+      - assets/**
+      - tests/**
+      - main.py
+      - MuseChrome.spec
+      - installer.nsi
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Windows x64
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements-build.txt
+
+      - name: Install build dependencies
+        run: python -m pip install -r requirements-build.txt
+
+      - name: Test account storage and configuration
+        run: python tests/test_store.py
+
+      - name: Test updater
+        run: python tests/test_update.py
+
+      - name: Test window resizing and account layout
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -p "test_window*.py" -v
+
+      - name: Read application version
+        id: metadata
+        shell: python
+        run: |
+          import os
+          import re
+          import sys
+
+          sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
+          from musechrome import __version__
+
+          if not re.fullmatch(r"\d+\.\d+\.\d+", __version__):
+              raise SystemExit("NSIS requires an application version in X.Y.Z format")
+          if any(int(part) > 65535 for part in __version__.split(".")):
+              raise SystemExit("NSIS version components must not exceed 65535")
+          build_name = f"MuseChrome-v{__version__}-windows-x64-build{os.environ['GITHUB_RUN_NUMBER']}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"version={__version__}\n")
+              output.write(f"build_name={build_name}\n")
+
+      - name: Build application with PyInstaller
+        run: python -m PyInstaller --noconfirm --clean MuseChrome.spec
+
+      - name: Create portable ZIP
+        env:
+          BUILD_NAME: ${{ steps.metadata.outputs.build_name }}
+        run: |
+          $appDir = Join-Path $PWD 'dist\MuseChrome'
+          foreach ($item in @('MuseChrome.exe', '_internal', '_internal\assets\icon.png', '_internal\assets\cacert.pem')) {
+            if (-not (Test-Path (Join-Path $appDir $item))) {
+              throw "Missing build output: $item"
+            }
+          }
+          Copy-Item LICENSE (Join-Path $appDir 'LICENSE.txt')
+          New-Item -ItemType Directory -Path artifacts -Force | Out-Null
+          Compress-Archive -Path $appDir -DestinationPath "artifacts\$env:BUILD_NAME.zip" -CompressionLevel Optimal
+
+      - name: Build NSIS installer
+        env:
+          APP_VERSION: ${{ steps.metadata.outputs.version }}
+          BUILD_NAME: ${{ steps.metadata.outputs.build_name }}
+        run: |
+          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "NSIS installation failed: $LASTEXITCODE" }
+          }
+          if (-not (Test-Path $makensis)) { throw 'Cannot find the NSIS compiler' }
+          $appDir = (Resolve-Path 'dist\MuseChrome').Path
+          $installerName = $env:BUILD_NAME.Replace('MuseChrome-v', 'MuseChrome-Setup-v') + '.exe'
+          $outFile = Join-Path $PWD "artifacts\$installerName"
+          & $makensis "/DVERSION=$env:APP_VERSION" "/DAPP_DIR=$appDir" "/DOUTFILE=$outFile" installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "NSIS build failed: $LASTEXITCODE" }
+          if (-not (Test-Path $outFile)) { throw 'NSIS did not produce an installer' }
+
+      - name: Generate SHA-256 checksums
+        run: |
+          $checksums = Get-ChildItem artifacts -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $checksums | Set-Content -Path artifacts\SHA256SUMS.txt -Encoding utf8
+
+      - name: Upload Windows packages
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.metadata.outputs.build_name }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      - name: Show download instructions
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          BUILD_NAME: ${{ steps.metadata.outputs.build_name }}
+        run: |
+          @"
+          ## Windows x64 build ready
+
+          [Download the build]($env:ARTIFACT_URL) from the Artifacts section below.
+
+          Extract the downloaded artifact, then run the Setup EXE or extract $env:BUILD_NAME.zip to use the portable app.
+          Keep MuseChrome.exe and its _internal directory together. SHA256SUMS.txt contains checksums for both packages.
+
+          Build artifacts are retained for 30 days. This build does not create a GitHub Release.
+          "@ | Add-Content -Path $env:GITHUB_STEP_SUMMARY

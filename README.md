@@ -62,13 +62,26 @@
 - 打不开账号时先去「环境自检」页查一遍，多数问题是代理工具没开或端口对不上。
 - 插件的个人设置不会从日常 Chrome 带过来，新装后按需在各账号里设置一次。
 
+## GitHub Actions 自动生成 Windows 程序
+
+仓库内的 [Build Windows 工作流](.github/workflows/build-windows.yml) 使用 GitHub 的 Windows x64 环境，先运行账号、更新与窗口交互测试，再生成便携版 ZIP 和 NSIS 安装包 EXE。本机不需要安装 Python、PyInstaller 或 NSIS，也不需要添加 Secrets。
+
+1. 打开仓库的 [Actions 页面](../../actions/workflows/build-windows.yml)。如果 fork 的仓库首次显示禁用提示，点 **I understand my workflows, go ahead and enable them**（或 **Enable workflows**）启用。
+2. 左侧选择 **Build Windows**，点击 **Run workflow**，分支选 `main`，再点绿色 **Run workflow**。之后向 `main` 推送程序、测试或构建配置改动时也会自动运行。
+3. 点击这次运行记录，等待 **Windows x64** 任务显示绿色成功标记；失败时展开红色步骤可查看日志。
+4. 在运行详情页底部 **Artifacts** 点击 `MuseChrome-v版本号-windows-x64-build编号` 下载（需要登录 GitHub），解压后得到安装包 EXE、便携版 ZIP 和 `SHA256SUMS.txt`。
+
+安装版双击名称带 `Setup` 的 EXE；便携版需再解压内层 ZIP，运行 `MuseChrome/MuseChrome.exe`，保持它和 `_internal` 文件夹在一起。构建编号用于区分同一版本源码的不同构建，程序版本号从 `musechrome/__init__.py` 自动读取。
+
+构建产物保留 **30 天**，过期后重新运行即可；工作流上传到 Actions 的 Artifacts，不会自动创建 Release。生成的 EXE 未签名，Windows 首次运行可能提示发布者未知。构建使用的依赖版本固定在 [requirements-build.txt](requirements-build.txt)。
+
 ## 从源码构建
 
-需要 Python 3.11 + PyQt6 + PyInstaller（Windows）：
+需要 Python 3.11（Windows x64）：
 
 ```bat
-pip install PyQt6 PyInstaller
-pyinstaller MuseChrome.spec
+python -m pip install -r requirements-build.txt
+python -m PyInstaller --noconfirm --clean MuseChrome.spec
 ```
 
 产物在 `dist/MuseChrome/` 文件夹（`MuseChrome.exe` ＋ `_internal/`）。
