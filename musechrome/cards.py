@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import QEasingCurve, QVariantAnimation, pyqtSignal
-from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtCore import QPointF, QRectF, QSize, Qt
 from PyQt6.QtGui import QColor, QCursor, QPainter
-from PyQt6.QtWidgets import QFrame
+from PyQt6.QtWidgets import QFrame, QLabel, QSizePolicy
 
 from .theme import C
 
@@ -16,6 +16,31 @@ def _mix(a: str, b: str, t: float) -> tuple[int, int, int]:
         round(getattr(ca, ch)() + (getattr(cb, ch)() - getattr(ca, ch)()) * t)
         for ch in ("red", "green", "blue")
     )
+
+
+class ElidedLabel(QLabel):
+    """单行信息随卡片收窄时省略，完整内容仍可悬停查看。"""
+
+    def __init__(self, text: str, parent=None):
+        super().__init__(text, parent)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setToolTip(text)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(24)
+
+    def minimumSizeHint(self):
+        return QSize(24, super().minimumSizeHint().height())
+
+    def paintEvent(self, event):
+        from PyQt6.QtGui import QPalette
+
+        painter = QPainter(self)
+        painter.setPen(self.palette().color(QPalette.ColorRole.WindowText))
+        painter.setFont(self.font())
+        text = self.fontMetrics().elidedText(
+            self.text(), Qt.TextElideMode.ElideRight, self.contentsRect().width()
+        )
+        painter.drawText(self.contentsRect(), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
 
 
 class AccountCard(QFrame):

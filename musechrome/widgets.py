@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QEasingCurve, QRectF, Qt, QVariantAnimation
+from PyQt6.QtCore import QEasingCurve, QPoint, QRect, QRectF, Qt, QVariantAnimation
 from PyQt6.QtGui import QColor, QPainter
-from PyQt6.QtWidgets import QListWidget, QPushButton, QStyleOptionViewItem, QStyledItemDelegate, QWidget
+from PyQt6.QtWidgets import (
+    QApplication, QListWidget, QPushButton, QStyleOptionViewItem, QStyledItemDelegate,
+    QWidget,
+)
 
 from .icons import draw_icon
 from .theme import C, grain_tile, paint_frosted  # noqa: F401  (paint_frosted 供外部复用)
@@ -495,36 +498,84 @@ def QApplication_style():
 
 
 class TitleBar(QWidget):
-    """自绘标题栏（配无边框窗口）：黑白横向渐变＋颗粒，左边软件图标和
-    标题，右边最小化/关闭按钮；按住空白处拖动可以移动窗口。"""
+    """自绘标题栏：保留渐变与颗粒，支持系统移动、最大化和拖动还原。"""
 
     def __init__(self, title: str, icon_pixmap=None, parent=None):
         from PyQt6.QtWidgets import QHBoxLayout, QLabel
 
         super().__init__(parent)
         self.setFixedHeight(38)
-        self._drag_from = None
+        self._drag_press: QPoint | None = None
+        self._drag_from: QPoint | None = None
+        self._dragging = False
+        self._system_moving = False
+        self._drag_ratio = 0.0
+        self._drag_title_y = 0
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 0, 0, 0)
         lay.setSpacing(8)
         if icon_pixmap is not None:
             ic = QLabel()
             ic.setPixmap(icon_pixmap)
+            ic.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             lay.addWidget(ic)
         lb = QLabel(title)
         lb.setStyleSheet("font-size: 12.5px;")
+        lb.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         lay.addWidget(lb)
         lay.addStretch(1)
         self.btn_min = QPushButton("—")
         self.btn_min.setObjectName("titleBtn")
         self.btn_min.setFixedSize(46, 38)
+        self.btn_min.setToolTip("最小化")
+        self.btn_min.setAccessibleName("最小化窗口")
         self.btn_min.clicked.connect(lambda: self.window().showMinimized())
         lay.addWidget(self.btn_min)
+        self.btn_max = QPushButton("□")
+        self.btn_max.setObjectName("titleBtn")
+        self.btn_max.setFixedSize(46, 38)
+        self.btn_max.clicked.connect(self.toggle_maximized)
+        lay.addWidget(self.btn_max)
         self.btn_close = QPushButton("✕")
         self.btn_close.setObjectName("titleBtn")
         self.btn_close.setFixedSize(46, 38)
+        self.btn_close.setToolTip("关闭")
+        self.btn_close.setAccessibleName("关闭窗口")
         self.btn_close.clicked.connect(lambda: self.window().close())
         lay.addWidget(self.btn_close)
+        self.sync_window_state()
+
+    def sync_window_state(self):
+        """主窗口的 WindowStateChange 中也应调用，覆盖系统菜单等状态变化。"""
+        window = self.window()
+        restored_action = window.isMaximized() or window.isFullScreen()
+        self.btn_max.setText("❐" if restored_action else "□")
+        action = "还原" if restored_action else "最大化"
+        self.btn_max.setToolTip(action)
+        self.btn_max.setAccessibleName(f"{action}窗口")
+
+    def toggle_maximized(self):
+        self._clear_drag()
+        window = self.window()
+        if window.isMaximized() or window.isFullScreen():
+            window.showNormal()
+        else:
+            window.showMaximized()
+        self.sync_window_state()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync_window_state()
+
+    def hideEvent(self, event):
+        self._clear_drag()
+        super().hideEvent(event)
+
+    def _clear_drag(self):
+        self._drag_press = None
+        self._drag_from = None
+        self._dragging = False
+        self._system_moving = False
 
     def paintEvent(self, event):
         from PyQt6.QtGui import QLinearGradient
@@ -552,21 +603,169 @@ class TitleBar(QWidget):
         super().paintEvent(event)
 
     def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        self._clear_drag()
+        window = self.window()
+        if window.isFullScreen():
+            event.ignore()
+            return
+        position = event.globalPosition().toPoint()
+        self._drag_press = position
+        self._drag_from = position - window.frameGeometry().topLeft()
+        self._drag_ratio = min(1.0, max(0.0, self._drag_from.x() / max(1, window.width())))
+        self._drag_title_y = min(self.height() - 1, max(0, int(event.position().y())))
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_from = (
-                event.globalPosition().toPoint() - self.window().frameGeometry().topLeft()
-            )
-        super().mousePressEvent(event)
+            self.toggle_maximized()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def _restore_for_drag(self, position: QPoint):
+        window = self.window()
+        normal_size = window.normalGeometry().size()
+        window.showNormal()
+        if normal_size.isValid():
+            window.resize(normal_size)
+        # 水平方向保留按下处在窗口中的比例，纵向让标题栏仍在鼠标下面。
+        offset = QPoint(
+            round(self._drag_ratio * (window.width() - 1)),
+            self.mapTo(window, QPoint(0, self._drag_title_y)).y(),
+        )
+        window.move(position - offset)
+        self._drag_from = position - window.frameGeometry().topLeft()
+        self.sync_window_state()
 
     def mouseMoveEvent(self, event):
-        if self._drag_from is not None and (
-            event.buttons() & Qt.MouseButton.LeftButton
-        ):
-            self.window().move(event.globalPosition().toPoint() - self._drag_from)
-        super().mouseMoveEvent(event)
+        if self._drag_press is None:
+            super().mouseMoveEvent(event)
+            return
+        if not event.buttons() & Qt.MouseButton.LeftButton:
+            self._clear_drag()
+            super().mouseMoveEvent(event)
+            return
+        position = event.globalPosition().toPoint()
+        if not self._dragging:
+            if (position - self._drag_press).manhattanLength() < QApplication.startDragDistance():
+                event.accept()
+                return
+            window = self.window()
+            if window.isFullScreen():
+                self._clear_drag()
+                event.accept()
+                return
+            if window.isMaximized():
+                self._restore_for_drag(position)
+            self._dragging = True
+            handle = window.windowHandle()
+            if handle is not None:
+                try:
+                    self._system_moving = bool(handle.startSystemMove())
+                except (AttributeError, NotImplementedError, RuntimeError):
+                    self._system_moving = False
+        if not self._system_moving and self._drag_from is not None:
+            self.window().move(position - self._drag_from)
+        event.accept()
 
     def mouseReleaseEvent(self, event):
-        self._drag_from = None
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._clear_drag()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+class WindowResizeHandle(QWidget):
+    """透明的边/角缩放区；调用方负责八个手柄的布局与窗口状态下的可见性。"""
+
+    def __init__(self, edges: Qt.Edge, parent=None):
+        super().__init__(parent)
+        cursors = {
+            Qt.Edge.LeftEdge: Qt.CursorShape.SizeHorCursor,
+            Qt.Edge.RightEdge: Qt.CursorShape.SizeHorCursor,
+            Qt.Edge.TopEdge: Qt.CursorShape.SizeVerCursor,
+            Qt.Edge.BottomEdge: Qt.CursorShape.SizeVerCursor,
+            Qt.Edge.LeftEdge | Qt.Edge.TopEdge: Qt.CursorShape.SizeFDiagCursor,
+            Qt.Edge.RightEdge | Qt.Edge.BottomEdge: Qt.CursorShape.SizeFDiagCursor,
+            Qt.Edge.RightEdge | Qt.Edge.TopEdge: Qt.CursorShape.SizeBDiagCursor,
+            Qt.Edge.LeftEdge | Qt.Edge.BottomEdge: Qt.CursorShape.SizeBDiagCursor,
+        }
+        edges = Qt.Edge(edges)
+        if edges not in cursors:
+            raise ValueError("edges 必须是一条边或相邻两边组成的角")
+        self.edges = edges
+        self.setCursor(cursors[edges])
+        self.setAutoFillBackground(False)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._resize_press: QPoint | None = None
+        self._resize_geometry: QRect | None = None
+
+    def _clear_resize(self):
+        self._resize_press = None
+        self._resize_geometry = None
+
+    def hideEvent(self, event):
+        self._clear_resize()
+        super().hideEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        self._clear_resize()
+        window = self.window()
+        if window.isMaximized() or window.isFullScreen():
+            event.ignore()
+            return
+        handle = window.windowHandle()
+        if handle is not None:
+            try:
+                if handle.startSystemResize(self.edges):
+                    event.accept()
+                    return
+            except (AttributeError, NotImplementedError, RuntimeError):
+                pass
+        self._resize_press = event.globalPosition().toPoint()
+        self._resize_geometry = QRect(window.geometry())
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._resize_press is None or self._resize_geometry is None:
+            super().mouseMoveEvent(event)
+            return
+        window = self.window()
+        if (not event.buttons() & Qt.MouseButton.LeftButton
+                or window.isMaximized() or window.isFullScreen()):
+            self._clear_resize()
+            super().mouseMoveEvent(event)
+            return
+        delta = event.globalPosition().toPoint() - self._resize_press
+        rect = self._resize_geometry
+        x, y, width, height = rect.x(), rect.y(), rect.width(), rect.height()
+        minimum, maximum = window.minimumSize(), window.maximumSize()
+        if self.edges & Qt.Edge.LeftEdge:
+            width = max(minimum.width(), min(maximum.width(), rect.width() - delta.x()))
+            x = rect.x() + rect.width() - width
+        elif self.edges & Qt.Edge.RightEdge:
+            width = max(minimum.width(), min(maximum.width(), rect.width() + delta.x()))
+        if self.edges & Qt.Edge.TopEdge:
+            height = max(minimum.height(), min(maximum.height(), rect.height() - delta.y()))
+            y = rect.y() + rect.height() - height
+        elif self.edges & Qt.Edge.BottomEdge:
+            height = max(minimum.height(), min(maximum.height(), rect.height() + delta.y()))
+        window.setGeometry(x, y, width, height)
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._clear_resize()
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
 
 

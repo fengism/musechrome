@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, QThread, QTimer, Qt, QVariantAnimation
+from PyQt6.QtCore import QEvent, QEasingCurve, QPoint, QPropertyAnimation, QRect, QSize, QThread, QTimer, Qt, QVariantAnimation
 from PyQt6.QtGui import QDesktopServices, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -34,7 +34,7 @@ from PyQt6.QtCore import QUrl
 
 from . import APP_NAME, REPO_URL, __patch__, __version__, extensions, store
 from .applog import get_log
-from .cards import AccountCard
+from .cards import AccountCard, ElidedLabel
 from .dialogs import AccountEditDialog, AccountProxyDialog
 from .health import HealthChecker, HealthPage
 from .logpage import LogPage
@@ -51,7 +51,7 @@ from .updater import (
 )
 from .fxbuttons import FxButton
 from .themeswitch import DayNightSwitch
-from .widgets import AnimButton, RailWidget, RippleButton, TitleBar
+from .widgets import AnimButton, RailWidget, RippleButton, TitleBar, WindowResizeHandle
 
 
 def _close_windows_for_pid(pid: int) -> int:
@@ -110,15 +110,18 @@ class MainWindow(QMainWindow):
         self._proc_timer.start(2500)
 
         self.setWindowTitle(f"{APP_NAME} v{__version__}")
-        # 无边框＋自绘标题栏（Smith 要黑白渐变标题栏，系统标题栏做不到渐变）
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
-        self.setFixedSize(1000, 640)
-        geo = self.cfg.get("win_geo")  # 只记位置；窗口大小固定（Smith 定）
-        if isinstance(geo, list) and len(geo) >= 2:
-            try:
-                self.move(int(geo[0]), int(geo[1]))
-            except Exception:
-                pass
+        self._window_ready = False
+        self._geometry_timer = QTimer(self)
+        self._geometry_timer.setSingleShot(True)
+        self._geometry_timer.setInterval(350)
+        self._geometry_timer.timeout.connect(self._save_window_state)
+        # 保留自绘标题栏，边缘缩放由透明手柄交给系统窗口管理器处理。
+        self.setWindowFlags(
+            Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowMinMaxButtonsHint | Qt.WindowType.WindowCloseButtonHint
+        )
+        self.setMinimumSize(1000, 640)
+        self.resize(1280, 800)
         set_theme(self.cfg.get("theme"))
         self.setStyleSheet(app_style(self.cfg.get("theme")))
         self._filter_text = ""
@@ -245,6 +248,11 @@ class MainWindow(QMainWindow):
         scroll.setWidget(self._cards_host)
         fix_scroll(scroll, self._cards_host)
         self._cards_scroll = scroll
+        self._card_columns = 0
+        self._cards_layout_timer = QTimer(self)
+        self._cards_layout_timer.setSingleShot(True)
+        self._cards_layout_timer.timeout.connect(self._layout_cards)
+        scroll.viewport().installEventFilter(self)
 
         main = QVBoxLayout()
         main.setContentsMargins(26, 20, 26, 18)
@@ -309,25 +317,153 @@ class MainWindow(QMainWindow):
             pix = QPixmap(str(ip0)).scaled(
                 18, 18, Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation)
-        outer.addWidget(TitleBar(f"{APP_NAME} v{__version__}", pix))
+        self._title_bar = TitleBar(f"{APP_NAME} v{__version__}", pix)
+        outer.addWidget(self._title_bar)
         outer.addLayout(body)
         central = FrostedRoot()
         central.setLayout(outer)
         self.setCentralWidget(central)
 
+        self._resize_handles = {
+            edges: WindowResizeHandle(edges, self)
+            for edges in (
+                Qt.Edge.LeftEdge, Qt.Edge.TopEdge, Qt.Edge.RightEdge, Qt.Edge.BottomEdge,
+                Qt.Edge.LeftEdge | Qt.Edge.TopEdge, Qt.Edge.RightEdge | Qt.Edge.TopEdge,
+                Qt.Edge.LeftEdge | Qt.Edge.BottomEdge, Qt.Edge.RightEdge | Qt.Edge.BottomEdge,
+            )
+        }
+        self._restore_window_geometry()
+        self._window_ready = True
+        self._update_resize_handles()
+        QApplication.instance().aboutToQuit.connect(self._save_window_state)
         self._rebuild_cards()
         self._show_page(0)
+
+    def _restore_window_geometry(self):
+        """兼容旧版位置记录；换屏幕后把窗口大小、位置收回到可用桌面。"""
+        screens = QApplication.screens()
+        screen = QApplication.primaryScreen()
+        geo = self.cfg.get("win_geo")
+        saved = None
+        if isinstance(geo, list) and len(geo) >= 2:
+            try:
+                saved = QRect(int(geo[0]), int(geo[1]), self.width(), self.height())
+                if len(geo) >= 4 and int(geo[2]) > 0 and int(geo[3]) > 0:
+                    saved.setSize(QSize(int(geo[2]), int(geo[3])))
+            except (TypeError, ValueError, OverflowError):
+                saved = None
+        if saved is not None and screens:
+            screen = max(
+                screens,
+                key=lambda s: (
+                    s.availableGeometry().intersected(saved).width()
+                    * s.availableGeometry().intersected(saved).height()
+                ),
+            )
+            if not screen.availableGeometry().intersects(saved):
+                screen = QApplication.primaryScreen()
+                saved = None
+        if screen is not None:
+            available = screen.availableGeometry()
+            self.setMinimumSize(min(1000, available.width()), min(640, available.height()))
+            rect = saved if saved is not None else QRect(QPoint(), self.size())
+            rect.setWidth(min(available.width(), max(self.minimumWidth(), rect.width())))
+            rect.setHeight(min(available.height(), max(self.minimumHeight(), rect.height())))
+            if saved is None:
+                rect.moveCenter(available.center())
+            rect.moveLeft(max(available.left(), min(rect.x(), available.right() - rect.width() + 1)))
+            rect.moveTop(max(available.top(), min(rect.y(), available.bottom() - rect.height() + 1)))
+            self.setGeometry(rect)
+        elif saved is not None:
+            self.setGeometry(saved)
+        self._restore_maximized = bool(self.cfg.get("win_maximized", False))
+        if self._restore_maximized:
+            self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
+
+    def _save_window_state(self):
+        if not self._window_ready:
+            return
+        rect = self.normalGeometry() if (
+            self.isMaximized() or self.isMinimized() or self.isFullScreen()
+        ) else self.geometry()
+        if not rect.isValid():
+            return
+        geo = [rect.x(), rect.y(), rect.width(), rect.height()]
+        maximized = self._restore_maximized if self.isMinimized() else self.isMaximized()
+        if self.cfg.get("win_geo") == geo and self.cfg.get("win_maximized", False) == maximized:
+            return
+        self.cfg["win_geo"] = geo
+        self.cfg["win_maximized"] = maximized
+        try:
+            store.save_config(self.cfg)
+        except OSError as exc:
+            get_log().error(f"保存窗口位置失败：{exc}")
+
+    def _update_resize_handles(self):
+        if not hasattr(self, "_resize_handles"):
+            return
+        w, h, edge, corner = self.width(), self.height(), 6, 12
+        rects = {
+            Qt.Edge.LeftEdge: QRect(0, corner, edge, h - corner * 2),
+            Qt.Edge.TopEdge: QRect(corner, 0, w - corner * 2, edge),
+            Qt.Edge.RightEdge: QRect(w - edge, corner, edge, h - corner * 2),
+            Qt.Edge.BottomEdge: QRect(corner, h - edge, w - corner * 2, edge),
+            Qt.Edge.LeftEdge | Qt.Edge.TopEdge: QRect(0, 0, corner, corner),
+            Qt.Edge.RightEdge | Qt.Edge.TopEdge: QRect(w - corner, 0, corner, corner),
+            Qt.Edge.LeftEdge | Qt.Edge.BottomEdge: QRect(0, h - corner, corner, corner),
+            Qt.Edge.RightEdge | Qt.Edge.BottomEdge: QRect(w - corner, h - corner, corner, corner),
+        }
+        for edges, handle in self._resize_handles.items():
+            handle.setGeometry(rects[edges])
+            handle.setVisible(not (self.isMaximized() or self.isFullScreen()))
+            handle.raise_()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_resize_handles()
+        if getattr(self, "_window_ready", False):
+            self._cards_layout_timer.start(0)
+            self._geometry_timer.start()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if getattr(self, "_window_ready", False):
+            self._geometry_timer.start()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and getattr(self, "_window_ready", False):
+            if not self.isMinimized():
+                self._restore_maximized = self.isMaximized()
+            self._title_bar.sync_window_state()
+            self._update_resize_handles()
+            self._geometry_timer.start()
+
+    def closeEvent(self, event):
+        self._geometry_timer.stop()
+        self._save_window_state()
+        super().closeEvent(event)
+
+    def eventFilter(self, obj, event):
+        if (hasattr(self, "_cards_scroll") and obj is self._cards_scroll.viewport()
+                and event.type() == QEvent.Type.Resize):
+            self._cards_layout_timer.start(0)
+        return super().eventFilter(obj, event)
 
     def _fit_cards_host(self):
         """卡片宿主至少撑满滚动区高度：宿主比视口矮时，露出来的视口底
         在真 Windows 上会渲成一块纯黑（Smith 图一实证），撑满就没这问题。"""
-        h = self._cards_scroll.viewport().height()
+        h = max(self._cards_scroll.viewport().height(), self._cards_grid.minimumSize().height())
         if h > 0:
             self._cards_host.setMinimumHeight(h)
 
     def showEvent(self, event):
         super().showEvent(event)
-        QTimer.singleShot(0, self._fit_cards_host)
+        self._title_bar.sync_window_state()
+        self._update_resize_handles()
+        self._cards_layout_timer.start(0)
+        if hasattr(self, "_notices"):
+            return
 
         # ---- 公告：先摆上次缓存，再后台拉最新 ----
         self._notices: list[dict] = []
@@ -504,37 +640,46 @@ class MainWindow(QMainWindow):
 
     # ---------- 账号卡片 ----------
     def _rebuild_cards(self):
-        # 账号总数不满 3 个时，卡片拉宽铺满整排（2 个各占一半、1 个占满）；
-        # 3 个及以上按原版等宽三列，最后一排不满也保持三列宽（Smith 拍板）
         shown = [
             a for a in self.accounts
             if not self._filter_text
             or self._filter_text.lower() in (a["name"] + str(a.get("note") or "")).lower()
         ]
-        n = len(shown)
-        cols = 3 if n >= 3 else max(1, n)
-        for c in range(3):
-            self._cards_grid.setColumnStretch(c, 1 if c < cols else 0)
         while self._cards_grid.count():
             item = self._cards_grid.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
                 w.deleteLater()
-        self._card_widgets = {}
-        cards = []
-        for idx, acc in enumerate(shown):
-            card = self._make_card(acc)
-            self._card_widgets[acc["id"]] = card
-            cards.append(card)
-            self._cards_grid.addWidget(card, idx // 3, idx % 3)
+        self._card_widgets = {a["id"]: self._make_card(a) for a in shown}
+        self._layout_cards(force=True)
         # 只在软件刚打开、第一次摆卡片时做一次错落淡入，之后重排不再动
         if not self._cards_animated:
             self._cards_animated = True
-            for i, card in enumerate(cards):
+            for i, card in enumerate(self._card_widgets.values()):
                 self._fade_in_card(card, i * 45)
         if hasattr(self, "stat_total"):
             self._refresh_stats()
-        QTimer.singleShot(0, self._fit_cards_host)
+
+    def _layout_cards(self, force=False):
+        """按视口宽度选择列数；缩放只挪卡片，保留选中态与按钮焦点。"""
+        cards = list(self._card_widgets.values())
+        margins = self._cards_grid.contentsMargins()
+        width = self._cards_scroll.viewport().width() - margins.left() - margins.right()
+        spacing = self._cards_grid.horizontalSpacing()
+        # 留足浏览器切换、打开按钮的空间；长文字不参与最小宽度计算。
+        card_width = max([320] + [card.minimumSizeHint().width() for card in cards])
+        cols = min(max(1, len(cards)), max(1, (width + spacing) // (card_width + spacing)))
+        if force or cols != self._card_columns:
+            while self._cards_grid.count():
+                self._cards_grid.takeAt(0)
+            for c in range(max(cols, self._card_columns)):
+                self._cards_grid.setColumnStretch(c, 1 if c < cols else 0)
+            for idx, card in enumerate(cards):
+                self._cards_grid.addWidget(card, idx // cols, idx % cols)
+                card.show()
+            self._card_columns = cols
+        self._fit_cards_host()
 
     def _fade_in_card(self, card: QWidget, delay_ms: int):
         eff = QGraphicsOpacityEffect(card)
@@ -573,7 +718,7 @@ class MainWindow(QMainWindow):
         selected = acc["id"] == self._selected_id
         card = AccountCard(acc["id"])
         card.set_selected(selected)
-        card.setMinimumWidth(210)
+        card.setMinimumWidth(320)
         card.clicked.connect(self._select_account)
         cl = QVBoxLayout(card)
         cl.setContentsMargins(16, 14, 16, 12)
@@ -590,11 +735,11 @@ class MainWindow(QMainWindow):
         top.addWidget(avatar)
         namecol = QVBoxLayout()
         namecol.setSpacing(1)
-        name = QLabel(acc["name"])
+        name = ElidedLabel(acc["name"])
         themed(name, "font-size: 15px; font-weight: bold; color: @text@;")
         namecol.addWidget(name)
         note_text = str(acc.get("note") or "").strip()
-        sub = QLabel(note_text if note_text else "独立配置")
+        sub = ElidedLabel(note_text if note_text else "独立配置")
         themed(sub, "font-size: 12px; color: @dim@;")
         namecol.addWidget(sub)
         top.addLayout(namecol, 1)
@@ -616,9 +761,9 @@ class MainWindow(QMainWindow):
                 status = "运行中"
         else:
             status = "未启动"
-        lbl_status = QLabel(status)
+        lbl_status = ElidedLabel(status)
         themed(lbl_status, "font-size: 12px; color: @dim@;")
-        top.addWidget(lbl_status)
+        top.addWidget(lbl_status, 1)
         cl.addLayout(top)
         # 第二行：浏览器分段开关 + 代理标记
         row2 = QHBoxLayout()
@@ -648,10 +793,9 @@ class MainWindow(QMainWindow):
             proxy_hint = f"代理：{acc['proxy']['host']}:{acc['proxy']['port']}"
         else:
             proxy_hint = "代理：跟随全局"
-        lbl_proxy = QLabel(proxy_hint)
+        lbl_proxy = ElidedLabel(proxy_hint)
         themed(lbl_proxy, "font-size: 12px; color: @dim@;")
-        row2.addWidget(lbl_proxy)
-        row2.addStretch(1)
+        row2.addWidget(lbl_proxy, 1)
         cl.addLayout(row2)
         # 第三行：打开/关闭 + 插件助手 + 编辑/代理/删除
         row3 = QHBoxLayout()
@@ -1126,6 +1270,7 @@ class MainWindow(QMainWindow):
             elif cfg_now.get("patch_tag"):
                 cfg_now["patch_tag"] = ""
             store.save_config(cfg_now)
+            self.cfg["patch_tag"] = cfg_now.get("patch_tag", "")
         except Exception:
             pass
         new_exe = Path(path)
@@ -1171,12 +1316,8 @@ class MainWindow(QMainWindow):
 
     # ---------- 设置 ----------
     def save_settings(self):
-        seen = self.cfg.get("notice_seen", "")
-        patch = self.cfg.get("patch_tag", "")
         old_theme = self.cfg.get("theme", "light")
-        self.cfg = {**store.DEFAULT_CONFIG, **self.page_settings.collect()}
-        self.cfg["notice_seen"] = seen  # 公告已读标记不在设置页里，别被保存设置冲掉
-        self.cfg["patch_tag"] = patch  # 补丁标记同理
+        self.cfg = {**store.DEFAULT_CONFIG, **self.cfg, **self.page_settings.collect()}
         store.save_config(self.cfg)
         self._refresh_proxy_label()
         get_log().action("保存设置")

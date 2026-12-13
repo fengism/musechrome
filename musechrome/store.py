@@ -37,7 +37,8 @@ DEFAULT_CONFIG = {
     "patch_tag": "",  # 已装过的同版本补丁标签（如 v1.9.1.1），防重复提示
     "theme": "light",  # dark 曜黑 / light 黑白分明（默认浅色，Smith 2026-11-22 定）
     "ui_v190_defaulted": False,  # v1.9.0 首次启动把外观强制回默认深色一次（老测试版存下的浅色不作数）
-    "win_geo": None,  # [x, y, w, h] 外观切换进程重启时把窗口放回原位用
+    "win_geo": None,  # [x, y, w, h] 普通窗口的位置与大小
+    "win_maximized": False,  # 下次启动恢复最大化状态
     "open_stats": {"date": "", "count": 0},  # 今日打开次数（总览页统计用）
 }
 
