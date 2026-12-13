@@ -66,6 +66,24 @@
 
 仓库内的 [Build Windows 工作流](.github/workflows/build-windows.yml) 使用 GitHub 的 Windows x64 环境，先运行账号、更新与窗口交互测试，再生成便携版 ZIP 和 NSIS 安装包 EXE。本机不需要安装 Python、PyInstaller 或 NSIS，也不需要添加 Secrets。
 
+**推送 tag：自动发 Release（发布新版用这个）**
+
+```sh
+# 1. 先把版本号改成要发布的版本，例如 1.9.2
+#    musechrome/__init__.py: __version__ = "1.9.2"
+git add musechrome/__init__.py
+git commit -m "release: v1.9.2"
+git tag v1.9.2
+git push origin main v1.9.2
+```
+
+推送 `v` 开头的 tag 会触发构建；测试全部通过后，把安装包、便携版和 `SHA256SUMS.txt` 作为附件发布到 [Releases](../../releases)（同名 Release 已存在时覆盖更新附件，可重复运行）。
+
+- tag 必须匹配 `musechrome/__init__.py` 里的版本号：`v1.9.2`（或补丁号 `v1.9.2.1`）。对不上会立即失败并提示先改版本号，避免发布版本号与程序内版本不一致。
+- 仓库需要允许 Actions 写入：**Settings → Actions → General → Workflow permissions** 选 **Read and write permissions**，否则发布 Release 这一步会报权限错误。
+
+**手动运行：只出 Artifacts（不确定要不要发布时用）**
+
 1. 打开仓库的 [Actions 页面](../../actions/workflows/build-windows.yml)。如果 fork 的仓库首次显示禁用提示，点 **I understand my workflows, go ahead and enable them**（或 **Enable workflows**）启用。
 2. 左侧选择 **Build Windows**，点击 **Run workflow**，分支选 `main`，再点绿色 **Run workflow**。之后向 `main` 推送程序、测试或构建配置改动时也会自动运行。
 3. 点击这次运行记录，等待 **Windows x64** 任务显示绿色成功标记；失败时展开红色步骤可查看日志。
@@ -73,7 +91,7 @@
 
 安装版双击名称带 `Setup` 的 EXE；便携版需再解压内层 ZIP，运行 `MuseChrome/MuseChrome.exe`，保持它和 `_internal` 文件夹在一起。构建编号用于区分同一版本源码的不同构建，程序版本号从 `musechrome/__init__.py` 自动读取。
 
-构建产物保留 **30 天**，过期后重新运行即可；工作流上传到 Actions 的 Artifacts，不会自动创建 Release。生成的 EXE 未签名，Windows 首次运行可能提示发布者未知。构建使用的依赖版本固定在 [requirements-build.txt](requirements-build.txt)。
+`main` 分支和手动运行的产物保留 **30 天**（只上传到 Artifacts，不创建 Release）；tag 构建同时发布 Release，长期可下载。生成的 EXE 未签名，Windows 首次运行可能提示发布者未知。构建使用的依赖版本固定在 [requirements-build.txt](requirements-build.txt)。
 
 ## 从源码构建
 

@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    tags: ['v*']
     paths:
       - .github/workflows/build-windows.yml
       - requirements-build.txt
@@ -15,7 +16,7 @@ on:
       - installer.nsi
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-windows-${{ github.ref }}
@@ -76,9 +77,25 @@ jobs:
           if any(int(part) > 65535 for part in __version__.split(".")):
               raise SystemExit("NSIS version components must not exceed 65535")
           build_name = f"MuseChrome-v{__version__}-windows-x64-build{os.environ['GITHUB_RUN_NUMBER']}"
+          installer_name = build_name.replace("MuseChrome-v", "MuseChrome-Setup-v", 1) + ".exe"
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"version={__version__}\n")
               output.write(f"build_name={build_name}\n")
+              output.write(f"installer_name={installer_name}\n")
+              output.write(f"portable_name={build_name}.zip\n")
+
+      - name: Check tag matches application version
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          APP_VERSION: ${{ steps.metadata.outputs.version }}
+        run: |
+          $match = [regex]::Match($env:GITHUB_REF_NAME, '^v(\d+\.\d+\.\d+)(\.\d+)?$')
+          if (-not $match.Success) {
+            throw "Tag '$env:GITHUB_REF_NAME' must look like v1.9.1 or v1.9.1.1"
+          }
+          if ($match.Groups[1].Value -ne $env:APP_VERSION) {
+            throw "Tag '$env:GITHUB_REF_NAME' does not match musechrome/__init__.py version '$env:APP_VERSION'; bump __version__ before tagging"
+          }
 
       - name: Build application with PyInstaller
         run: python -m PyInstaller --noconfirm --clean MuseChrome.spec
@@ -100,7 +117,7 @@ jobs:
       - name: Build NSIS installer
         env:
           APP_VERSION: ${{ steps.metadata.outputs.version }}
-          BUILD_NAME: ${{ steps.metadata.outputs.build_name }}
+          INSTALLER_NAME: ${{ steps.metadata.outputs.installer_name }}
         run: |
           $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
           if (-not (Test-Path $makensis)) {
@@ -109,8 +126,7 @@ jobs:
           }
           if (-not (Test-Path $makensis)) { throw 'Cannot find the NSIS compiler' }
           $appDir = (Resolve-Path 'dist\MuseChrome').Path
-          $installerName = $env:BUILD_NAME.Replace('MuseChrome-v', 'MuseChrome-Setup-v') + '.exe'
-          $outFile = Join-Path $PWD "artifacts\$installerName"
+          $outFile = Join-Path $PWD "artifacts\$env:INSTALLER_NAME"
           & $makensis "/DVERSION=$env:APP_VERSION" "/DAPP_DIR=$appDir" "/DOUTFILE=$outFile" installer.nsi
           if ($LASTEXITCODE -ne 0) { throw "NSIS build failed: $LASTEXITCODE" }
           if (-not (Test-Path $outFile)) { throw 'NSIS did not produce an installer' }
@@ -133,18 +149,90 @@ jobs:
           retention-days: 30
           compression-level: 0
 
+      - name: Prepare release files
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          APP_VERSION: ${{ steps.metadata.outputs.version }}
+          INSTALLER_NAME: ${{ steps.metadata.outputs.installer_name }}
+          PORTABLE_NAME: ${{ steps.metadata.outputs.portable_name }}
+        run: |
+          New-Item -ItemType Directory -Path release -Force | Out-Null
+          Copy-Item "artifacts\$env:INSTALLER_NAME" "release\MuseChrome-Setup-v$env:APP_VERSION.exe"
+          Copy-Item "artifacts\$env:PORTABLE_NAME" "release\MuseChrome-v$env:APP_VERSION.zip"
+          $checksums = Get-ChildItem release -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $checksums | Set-Content -Path release\SHA256SUMS.txt -Encoding utf8
+          @'
+          ## 下载
+
+          - 安装版：`MuseChrome-Setup-v{0}.exe`，双击安装，可选安装目录。
+          - 便携版：`MuseChrome-v{0}.zip`，解压后运行 `MuseChrome/MuseChrome.exe`，需保留 `_internal` 文件夹。
+          - 校验值：`SHA256SUMS.txt`。
+
+          账号数据保存在程序旁边的 `MuseChromeData/` 文件夹，卸载或升级不会删除。EXE 未签名，Windows 首次运行可能提示发布者未知。
+
+          完整说明见 [README](https://github.com/{1}/blob/{2}/README.md)。
+          '@ -f $env:APP_VERSION, $env:GITHUB_REPOSITORY, $env:GITHUB_REF_NAME | Set-Content -Path release-notes.md -Encoding utf8
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_VERSION: ${{ steps.metadata.outputs.version }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $assets = @(
+            "release\MuseChrome-Setup-v$env:APP_VERSION.exe",
+            "release\MuseChrome-v$env:APP_VERSION.zip",
+            "release\SHA256SUMS.txt"
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset)) { throw "Missing release asset: $asset" }
+          }
+          $exists = $false
+          try {
+            gh release view $tag --json tagName 2>$null | Out-Null
+            $exists = ($LASTEXITCODE -eq 0)
+          } catch {
+            $exists = $false
+          }
+          if ($exists) {
+            gh release upload $tag $assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Uploading release assets failed: $LASTEXITCODE" }
+            gh release edit $tag --title "MuseChrome $tag" --notes-file release-notes.md
+            if ($LASTEXITCODE -ne 0) { throw "Updating release notes failed: $LASTEXITCODE" }
+          } else {
+            gh release create $tag $assets --title "MuseChrome $tag" --notes-file release-notes.md
+            if ($LASTEXITCODE -ne 0) { throw "Creating release failed: $LASTEXITCODE" }
+          }
+
       - name: Show download instructions
         env:
           ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
           BUILD_NAME: ${{ steps.metadata.outputs.build_name }}
         run: |
-          @"
-          ## Windows x64 build ready
-
-          [Download the build]($env:ARTIFACT_URL) from the Artifacts section below.
-
-          Extract the downloaded artifact, then run the Setup EXE or extract $env:BUILD_NAME.zip to use the portable app.
-          Keep MuseChrome.exe and its _internal directory together. SHA256SUMS.txt contains checksums for both packages.
-
-          Build artifacts are retained for 30 days. This build does not create a GitHub Release.
-          "@ | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          $lines = @(
+            '## Windows x64 build ready',
+            '',
+            "[Download the build]($env:ARTIFACT_URL) from the Artifacts section below.",
+            '',
+            "Extract the downloaded artifact, then run the Setup EXE or extract $env:BUILD_NAME.zip to use the portable app.",
+            'Keep MuseChrome.exe and its _internal directory together. SHA256SUMS.txt contains checksums for both packages.',
+            '',
+            'Build artifacts are retained for 30 days.'
+          )
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $lines += @(
+              '',
+              "Tag $env:GITHUB_REF_NAME was published as a GitHub Release:",
+              "https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$env:GITHUB_REF_NAME"
+            )
+          } else {
+            $lines += @(
+              '',
+              'Only tag pushes publish a GitHub Release; this run is available from Artifacts only.'
+            )
+          }
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`n")
